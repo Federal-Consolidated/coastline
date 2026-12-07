@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Dialogs
 import QtQuick.Layouts
 import "../components"
 import "../jobs"
@@ -53,6 +54,16 @@ PageScaffold {
                     spacing: 6
                     ListSection {
                         title: qsTr("Your Projects")
+                        RowLayout {
+                            Layout.fillWidth: true; Layout.leftMargin: 14; Layout.rightMargin: 14; Layout.bottomMargin: 4
+                            GlassButton {
+                                title: qsTr("Import .dd / .crproj…")
+                                symbol: "square.and.arrow.down"
+                                large: false
+                                onClicked: legacyFileDialog.open()
+                            }
+                            Item { Layout.fillWidth: true }
+                        }
                         Text {
                             visible: page.head.recentProjects.length === 0 && page.jobRows.length === 0
                             text: qsTr("Projects you save show here, with the jobs you ran on the machine.")
@@ -226,5 +237,96 @@ PageScaffold {
         Text { text: qsTr("Its measurements and notes go with it. This can't be undone."); color: Theme.secondaryLabel; font.pixelSize: 12 }
         standardButtons: Dialog.Cancel | Dialog.Ok
         onAccepted: { if (page.selection === "journal:" + entry.id) page.selection = ""; page.journal.remove(entry.id) }
+    }
+
+    FileDialog {
+        id: legacyFileDialog
+        title: qsTr("Import Legacy CNC Job")
+        nameFilters: [qsTr("Legacy CNC Jobs (*.dd *.crproj)"), qsTr("All Files (*)")]
+        onAccepted: {
+            var info = page.jobs.inspectLegacyFile(selectedFile.toString())
+            if (!info.ok) {
+                legacyErrorDialog.message = info.error || qsTr("Could not read this job archive.")
+                legacyErrorDialog.open()
+                return
+            }
+            if (info.jobs.length === 1) {
+                var res = page.jobs.importLegacyFile(info.path, 0)
+                if (res.ok && res.folders.length > 0) page.select("job:" + res.folders[0])
+                else if (!res.ok) { legacyErrorDialog.message = res.error; legacyErrorDialog.open() }
+            } else if (info.jobs.length > 1) {
+                legacyPickerDialog.archivePath = info.path
+                legacyPickerDialog.archiveName = info.name
+                legacyPickerDialog.jobList = info.jobs
+                legacyPickerDialog.open()
+            }
+        }
+    }
+
+    Dialog {
+        id: legacyPickerDialog
+        property string archivePath: ""
+        property string archiveName: ""
+        property var jobList: []
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        modal: true
+        width: 460
+        title: qsTr("Import from %1").arg(archiveName)
+        standardButtons: Dialog.Cancel
+        ColumnLayout {
+            width: parent.width
+            spacing: 8
+            Text {
+                text: qsTr("This package contains %1 jobs. Pick one to import, or import all of them.").arg(legacyPickerDialog.jobList.length)
+                color: Theme.secondaryLabel; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true
+            }
+            Repeater {
+                model: legacyPickerDialog.jobList
+                delegate: RowLayout {
+                    required property var modelData
+                    Layout.fillWidth: true; spacing: 8
+                    ColumnLayout {
+                        Layout.fillWidth: true; spacing: 2
+                        Text { text: modelData.title; color: Theme.label; font.pixelSize: 13; font.weight: Font.DemiBold; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                        Text { text: qsTr("%1 steps · %2 programs · %3 images").arg(modelData.steps).arg(modelData.programs).arg(modelData.images); color: Theme.secondaryLabel; font.pixelSize: 11 }
+                    }
+                    Button {
+                        text: qsTr("Import")
+                        onClicked: {
+                            var res = page.jobs.importLegacyFile(legacyPickerDialog.archivePath, modelData.index)
+                            legacyPickerDialog.close()
+                            if (res.ok && res.folders.length > 0) page.select("job:" + res.folders[0])
+                            else if (!res.ok) { legacyErrorDialog.message = res.error; legacyErrorDialog.open() }
+                        }
+                    }
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true; Layout.topMargin: 6
+                Item { Layout.fillWidth: true }
+                Button {
+                    text: qsTr("Import All")
+                    highlighted: true
+                    onClicked: {
+                        var res = page.jobs.importLegacyFile(legacyPickerDialog.archivePath, -1)
+                        legacyPickerDialog.close()
+                        if (res.ok && res.folders.length > 0) page.select("job:" + res.folders[0])
+                        else if (!res.ok) { legacyErrorDialog.message = res.error; legacyErrorDialog.open() }
+                    }
+                }
+            }
+        }
+    }
+
+    Dialog {
+        id: legacyErrorDialog
+        property string message: ""
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        modal: true
+        title: qsTr("Legacy Import Failed")
+        standardButtons: Dialog.Ok
+        Text { text: legacyErrorDialog.message; color: Theme.secondaryLabel; font.pixelSize: 12; wrapMode: Text.WordWrap; width: 360 }
     }
 }

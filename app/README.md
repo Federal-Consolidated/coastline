@@ -1,11 +1,8 @@
 # Coastline (Qt)
 
-The cross-platform Coastline app for Windows and macOS, replacing the Swift app step by step.
+The cross-platform Coastline desktop app for macOS and Windows.
 Built with Qt 6 (PySide6): Qt Quick screens, a QRhi 3D view (Metal on macOS,
-Direct3D 11 on Windows) and the existing Python geometry engine in `../engine`.
-
-**Status: step 1.** Opens a STEP, IGES or Rhino part through the engine and shows it in
-3D. The Swift app in `../Coastline` is still the shipping app.
+Direct3D 11 on Windows) and the Python/C++ geometry engine in `../engine`.
 
 ## Run
 

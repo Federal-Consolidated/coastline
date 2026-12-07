@@ -12,6 +12,7 @@ ScrollView {
     property var jobs: app.jobs
     property var mill: app.mill
     property bool clear: false
+    property bool wcsOverride: false
     property var ticked: ({})
     readonly property var r: (jobs.revision, mill.state, jobs.runState())
     readonly property var st: r.step || null
@@ -53,17 +54,50 @@ ScrollView {
         Card {
             visible: view.r.index === -1
             title: qsTr("Before you start")
+            readonly property var wcs: view.r.wcsCheck || ({ hasChecks: false, ok: true, status: "none", message: "", rows: [] })
             Label { text: qsTr("On the machine, each of these must be true. Tick each one; the job starts when all are."); color: Theme.secondary; wrapMode: Text.WordWrap; Layout.fillWidth: true }
             Repeater {
                 model: view.r.requirements || []
                 delegate: CheckBox { required property var modelData; required property int index; text: modelData; checked: view.ticked[index] === true
                     onToggled: { var t = Object.assign({}, view.ticked); t[index] = checked; view.ticked = t } }
             }
+            ColumnLayout {
+                visible: parent.wcs.hasChecks === true
+                Layout.fillWidth: true
+                spacing: 6
+                RowLayout {
+                    Layout.fillWidth: true
+                    Label { text: qsTr("Work Offset Check ($#)"); font.weight: Font.DemiBold; Layout.fillWidth: true }
+                    Button { visible: view.mill.state.open === true; text: qsTr("Refresh ($#)"); onClicked: view.mill.send("$#") }
+                }
+                Label {
+                    text: parent.parent.wcs.message || ""
+                    color: parent.parent.wcs.ok ? Theme.ok : parent.parent.wcs.status === "failed" ? Theme.danger : Theme.warning
+                    wrapMode: Text.WordWrap; Layout.fillWidth: true
+                }
+                Repeater {
+                    model: parent.parent.wcs.rows || []
+                    delegate: Label {
+                        required property var modelData
+                        text: (modelData.ok ? "✓ " : "⚠ ") + modelData.wcs + ": " + modelData.detail + " (expected " + modelData.expected + ", actual " + modelData.actual + ")"
+                        color: modelData.ok ? Theme.secondary : Theme.warning
+                        font.pixelSize: Theme.smallFont
+                        wrapMode: Text.WordWrap; Layout.fillWidth: true
+                    }
+                }
+                CheckBox {
+                    visible: parent.parent.wcs.ok !== true && view.r.simulated !== true
+                    text: qsTr("I have verified the work offsets and want to continue anyway.")
+                    checked: view.wcsOverride
+                    onToggled: view.wcsOverride = checked
+                }
+            }
             RowLayout {
                 Button { text: qsTr("End Job"); onClicked: view.jobs.endRun() }
                 Item { Layout.fillWidth: true }
                 Button { text: qsTr("▶  Start"); highlighted: true
                     enabled: (view.r.requirements || []).every((x, i) => view.ticked[i] === true)
+                             && (!parent.parent.wcs.hasChecks || parent.parent.wcs.ok || view.r.simulated === true || view.wcsOverride)
                     onClicked: view.jobs.nextStep() }
             }
         }
@@ -85,6 +119,14 @@ ScrollView {
             visible: view.st !== null
             title: view.st ? view.st.setup + " · " + qsTr("step %1 of %2").arg(view.r.index + 1).arg(view.r.count) : ""
             Label { text: view.st ? view.st.title : ""; font.pixelSize: 16; font.weight: Font.DemiBold; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+            Image {
+                visible: view.st && (view.st.imageUrl || "") !== ""
+                source: view.st ? (view.st.imageUrl || "") : ""
+                fillMode: Image.PreserveAspectFit
+                Layout.fillWidth: true
+                Layout.maximumHeight: 280
+                smooth: true
+            }
             Label { visible: view.st && view.st.text !== ""; text: view.st ? view.st.text : ""; textFormat: Text.MarkdownText; wrapMode: Text.WordWrap; Layout.fillWidth: true }
             Repeater {
                 model: view.st ? view.st.items : []
@@ -97,9 +139,24 @@ ScrollView {
                 wrapMode: Text.WordWrap; Layout.fillWidth: true
             }
 
+            // Legacy branching popup prompt.
+            ColumnLayout {
+                visible: view.st && view.st.popup !== null && view.st.program === null
+                Layout.fillWidth: true
+                spacing: 8
+                Label { visible: view.st && view.st.popup && view.st.popup.title !== ""; text: view.st && view.st.popup ? view.st.popup.title : ""; font.weight: Font.DemiBold; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                Label { text: view.st && view.st.popup ? view.st.popup.text : ""; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                RowLayout {
+                    Button { text: qsTr("Back"); onClicked: view.jobs.backStep() }
+                    Item { Layout.fillWidth: true }
+                    Button { text: qsTr("No"); onClicked: view.jobs.choosePopup(false) }
+                    Button { text: qsTr("Yes"); highlighted: true; onClicked: view.jobs.choosePopup(true) }
+                }
+            }
+
             // A step by hand.
             ColumnLayout {
-                visible: view.st && view.st.program === null
+                visible: view.st && view.st.program === null && view.st.popup === null
                 Layout.fillWidth: true
                 CheckBox { id: confirmed; visible: view.st && view.st.caution !== ""; text: view.st ? view.st.caution : "" }
                 RowLayout {
@@ -113,7 +170,7 @@ ScrollView {
             ColumnLayout {
                 visible: view.st && view.st.program !== null
                 Layout.fillWidth: true
-                readonly property var m: view.st && view.r.step ? (view.r.step.mill || {}) : {}
+                readonly property var m: view.r.mill || {}
                 readonly property var status: m.status || null
                 readonly property bool running: status !== null && status.outcome === "running"
                 readonly property bool done: view.st ? view.st.done : false

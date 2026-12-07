@@ -10,12 +10,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QObject, Slot
+from PySide6.QtCore import QObject, QUrl, Slot
 
 from ..core.export.guided_job import air_cut
 from ..core.post.toolpath import OperationToolpath, Role, ToolpathGeometry
 from ..core.program import gcode_reader as GCodeReader
 from ..core.program import stl_reader as STLReader
+from ..core.program.legacy_import import evaluate_wcs_checks, import_legacy_archive, inspect_archive
 from ..core.program.program_job import ModelRole, ProgramJob, Purpose, StepKind
 from ..core.safety.gcode_validator import time_estimate_seconds
 from ..core.sim.dexel import CutCheck, ToolShape
@@ -484,6 +485,21 @@ class JobsModel(QObject):
         self.run = None
         self.touch()
 
+    @staticmethod
+    def _resolve_jump(current: int, spec: str | None, total: int) -> int:
+        """Resolve a legacy `go_to` / `popup_*_step` spec (absolute index or relative `+n`/`-n`)."""
+        if not spec or not spec.strip():
+            return min(current + 1, total)
+        s = spec.strip()
+        try:
+            if s.startswith(("+", "-")):
+                target = current + int(s)
+            else:
+                target = int(s)
+        except ValueError:
+            return min(current + 1, total)
+        return max(0, min(target, total))
+
     def next(self) -> None:
         self.stop_animation()
         r = self.run
@@ -492,7 +508,25 @@ class JobsModel(QObject):
         item = r.current
         if item is not None and item.step.kind != StepKind.RUN:
             r.done.add(item.id)
-        r.index = min(r.index + 1, len(r.items))
+        go_to = item.step.go_to if item is not None else None
+        r.index = self._resolve_jump(r.index, go_to, len(r.items))
+        r.started = None
+        self.show_current()
+        self.touch()
+
+    def choose_popup(self, yes: bool) -> None:
+        """Advance a legacy step that presents a Yes/No branching popup."""
+        self.stop_animation()
+        r = self.run
+        if r is None:
+            return
+        item = r.current
+        if item is None:
+            return
+        r.done.add(item.id)
+        popup = item.step.popup
+        spec = (popup.yes_step if yes else popup.no_step) if popup is not None else None
+        r.index = self._resolve_jump(r.index, spec, len(r.items))
         r.started = None
         self.show_current()
         self.touch()
@@ -700,6 +734,58 @@ class JobsUI(JobsModel):
         if e is not None:
             self.delete(e)
 
+    @staticmethod
+    def _local_path(raw: str) -> Path:
+        if raw.startswith("file:"):
+            local = QUrl(raw).toLocalFile()
+            if local:
+                return Path(local)
+        return Path(raw)
+
+    @Slot(str, result="QVariantMap")
+    def inspectLegacyFile(self, path: str) -> dict:
+        try:
+            local = self._local_path(path)
+            jobs = inspect_archive(local)
+            return {
+                "ok": True,
+                "path": str(local),
+                "name": local.name,
+                "jobs": [
+                    {
+                        "index": j.index,
+                        "title": j.title,
+                        "summary": j.summary,
+                        "steps": j.step_count,
+                        "programs": j.program_count,
+                        "images": j.image_count,
+                        "warnings": list(j.warnings),
+                    }
+                    for j in jobs
+                ],
+            }
+        except Exception as exc:  # noqa: BLE001
+            self.lastError = str(exc)
+            return {"ok": False, "error": str(exc), "jobs": []}
+
+    @Slot(str, int, result="QVariantMap")
+    def importLegacyFile(self, path: str, job_index: int = -1) -> dict:
+        try:
+            local = self._local_path(path)
+            idx = None if job_index < 0 else job_index
+            folders = import_legacy_archive(local, user_folder(), job_index=idx)
+            self.reload()
+            if folders:
+                self.selection = folders[0]
+                e = self.selected
+                if e is not None:
+                    spawn(self.load_models(e), "job models")
+                self.touch()
+            return {"ok": True, "folders": [str(f) for f in folders], "count": len(folders)}
+        except Exception as exc:  # noqa: BLE001
+            self.lastError = str(exc)
+            return {"ok": False, "error": str(exc), "folders": [], "count": 0}
+
     @Slot(result="QVariantMap")
     def detail(self) -> dict:
         e = self.selected
@@ -794,6 +880,10 @@ class JobsUI(JobsModel):
         self.retry_current()
 
     @Slot(bool)
+    def choosePopup(self, yes: bool) -> None:
+        self.choose_popup(yes)
+
+    @Slot(bool)
     def runCurrent(self, air: bool) -> None:
         if self.mill is not None:
             spawn(self.run_current(self.mill, air), "run step")
@@ -806,8 +896,17 @@ class JobsUI(JobsModel):
         entry = next((e for e in self.entries if e.folder == r.folder), None)
         if entry is None:
             return {}
+        mill_open = bool(self.mill is not None and self.mill.is_open)
+        wcs_lookup = (self.mill.snapshot.offset if self.mill is not None else None)
+        wcs_report = evaluate_wcs_checks(
+            entry.job.wcs_checks,
+            wcs_lookup,
+            is_open=mill_open,
+            failed_message=entry.job.wcs_check_failed_message,
+        )
         out = {"title": entry.job.title, "index": r.index, "count": len(r.items), "simulated": r.simulated,
                "requirements": list(entry.job.requirements), "finished": r.index >= len(r.items),
+               "wcsCheck": wcs_report,
                "steps": [{"id": it.id, "title": it.step.title, "setup": it.setup.title, "done": it.id in r.done, "current": k == r.index}
                          for k, it in enumerate(r.items)], "animation": self.animation if self.animation is not None else -1}
         item = r.current
@@ -815,8 +914,21 @@ class JobsUI(JobsModel):
             st = item.step
             tool = entry.job.tool(st.tool) if st.tool else None
             prog = entry.job.program(st.program) if st.program else None
+            image_url = ""
+            if st.image:
+                img_path = (entry.folder / st.image).resolve()
+                if img_path.exists():
+                    image_url = img_path.as_uri()
+            popup = ({
+                "title": st.popup.title,
+                "text": st.popup.text,
+                "waitTime": st.popup.wait_time,
+                "yesStep": st.popup.yes_step,
+                "noStep": st.popup.no_step,
+            } if st.popup is not None else None)
             out["step"] = {"id": item.id, "kind": st.kind.value, "title": st.title, "setup": item.setup.title, "text": st.text or "",
                            "items": list(st.items), "caution": st.caution or "", "done": item.id in r.done,
+                           "imageUrl": image_url, "timeout": st.timeout, "unskippable": st.unskippable, "popup": popup,
                            "check": {"what": st.check.what, "expected": st.check.expected, "tolerance": st.check.tolerance} if st.check else None,
                            "tool": {"name": tool.name, "collet": tool.collet, "fitting": tool.fitting or "", "diameter": tool.diameter} if tool else None,
                            "program": {"id": prog.id, "title": prog.title, "purpose": prog.purpose.value,

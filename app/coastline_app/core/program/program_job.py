@@ -141,6 +141,27 @@ class Check:
 
 
 @dataclass
+class StepPopup:
+    """A confirmation/branching prompt carried over from legacy .dd / .crproj steps."""
+
+    text: str
+    title: str = ""
+    wait_time: int = 0
+    yes_step: str = ""  # absolute 0-based index or relative "+n"/"-n"
+    no_step: str = ""
+
+
+@dataclass
+class WCSCheck:
+    """Expected work-coordinate-system offset (G54–G59) verified before running."""
+
+    wcs: int  # 54…59
+    x: float
+    y: float
+    z: float
+
+
+@dataclass
 class Step:
     id: str
     kind: StepKind
@@ -152,6 +173,15 @@ class Step:
     tool: str | None = None
     check: Check | None = None
     when: list[Condition] = field(default_factory=list)
+    image: str | None = None  # relative path inside job folder (e.g. images/step.jpg)
+    timeout: int = 0
+    pause: bool = False
+    reset: bool = False
+    unskippable: bool = False
+    popup: StepPopup | None = None
+    go_to: str | None = None  # absolute index or relative "+n"/"-n" after step completes
+    condition_name: str | None = None
+    condition_value: int = 0
 
 
 @dataclass
@@ -180,6 +210,8 @@ class ProgramJob:
     models: list[Model] = field(default_factory=list)
     programs: list[ProgramFile] = field(default_factory=list)
     setups: list[JobSetup] = field(default_factory=list)
+    wcs_checks: list[WCSCheck] = field(default_factory=list)
+    wcs_check_failed_message: str | None = None
 
     def choices(self, chosen: dict[str, str] | None = None) -> dict[str, str]:
         chosen = chosen or {}

@@ -1,6 +1,6 @@
 # Coastline
 
-Open-source CAM, guided setups and machine control for GRBL desktop mills, as a native Mac app.
+Open-source CAM, guided setups and machine control for GRBL desktop mills, on macOS and Windows.
 
 Coastline plans a part from CAD to a guided job: orientations, holding, tools, feeds and toolpaths,
 with a simulation and safety checks. It then runs the job on the mill itself, step by step. It also
@@ -74,56 +74,48 @@ instance calibration is implemented. Digital checks do not certify full collisio
 
 ## Requirements
 
-- macOS 26 or later on Apple Silicon
-- Swift 6 (Xcode or the Command Line Tools)
-- [uv](https://docs.astral.sh/uv/) for the Python geometry engine
+- macOS (Apple Silicon) or Windows 10/11
+- [uv](https://docs.astral.sh/uv/) (manages the Python 3.11 environment for both `app/` and `engine/`)
 
 ## Build and run
 
 ```bash
-cd engine && uv sync && native/build.sh   # the geometry engine
-scripts/selftest.sh                        # CoastlineCore and engine tests
-(cd MillCore && swift build --product MillCoreSelfTest && .build/debug/MillCoreSelfTest)
-scripts/build-app.sh                       # build the app
-Coastline/.build/debug/Coastline           # start it
+cd engine && uv sync && uv run python native/build.py   # geometry engine + C++ kernels
+cd ../app && uv sync --group dev && uv run python scripts/build_native.py
+uv run coastline                                        # start the app
 ```
 
-Set `BUNDLE_ID` when you package a branded build (`scripts/make-app.sh`). Check a job folder before you
-ship it with `COASTLINE_JOB=/path/to/job` and the self-tests.
+Run tests with:
 
-For local iteration, double-click **scripts/Coastline Debug.command**, or run
-`python3 scripts/dev-app.py --watch`. Keep that one debug session running: Swift, Metal,
-engine Python and resource edits trigger a build and automatic relaunch. Failed builds leave
-the current app open; the compiler log is **build/dev/build.log**. Starting the launcher a
-second time does not create another watcher.
+```bash
+scripts/selftest.sh                                     # app + engine pytest suites
+```
 
-Debug relaunches restore the part, unsaved project setup/operations, completed toolpaths,
-workflow step, page, playback position and camera from **build/dev/session.json**, separately
-from project files. In-progress generation and Digital Machine position reset. This is an
-automatic relaunch, not in-process SwiftUI hot reload. Use `--page control` to open Machine
-Control explicitly; otherwise the previous page resumes. Physical-machine connections are
-disabled in debug mode. Stop the watcher with Ctrl-C and launch normally to use hardware.
+To package a standalone macOS `.app` or Windows installer (`Coastline-Setup.exe` via Inno Setup):
+
+```bash
+cd app && uv run python scripts/package.py
+```
 
 ## Viewport navigation
 
 | Input | Action |
 |---|---|
 | Drag | Orbit |
-| Two-finger scroll | Pan |
-| Pinch | Zoom |
-| Option-drag or right-drag | Pan |
-| Double-click | Frame everything |
+| Right-, middle- or Alt-drag; two-finger scroll (Mac) | Pan |
+| Mouse wheel, pinch, Ctrl + scroll | Zoom |
+| Double-click, **Fit** | Frame everything |
 
 ## Layout
 
 | Folder | What |
 |---|---|
-| `Coastline/` | The SwiftUI app |
-| `CoastlineCore/` | Planning, feeds, post-processor, safety checks, guided-job export, program jobs |
-| `Viewport/` | Metal 3D viewport |
-| `MillCore/` | Machine session (serial, GRBL protocol, homing, jogging, program runs), `.crproj` reader and writer |
+| `app/` | Cross-platform Qt 6 (PySide6 / QML / QRhi) app, planning core, GRBL machine session, guided job runner |
 | `engine/` | Python and C++ geometry engine: CAD import, toolpaths, simulation |
 | `resources/` | Example projects, samples, machine and fixture models |
+| `docs/` | Technical architecture, machine profiles, workholding and safety documentation |
+
+*(The legacy SwiftUI macOS implementation is preserved in Git under the `swift-archive` tag.)*
 
 ## License
 

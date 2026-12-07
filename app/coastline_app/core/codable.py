@@ -1,17 +1,11 @@
-"""JSON the way Swift's Codable writes it, so files saved by the Swift app open here and the
-other way round.
+"""Dataclass JSON serialization for Coastline files (`Inventory.json`, `job.json`, `.coastline`).
 
-Conventions (Swift's synthesized Codable + JSONEncoder defaults):
-- property names are the keys: snake_case fields map to camelCase (`json_key` overrides);
-- nil optionals are left out (encodeIfPresent); missing keys decode to the field default;
-- enums with raw values encode as the raw value;
-- `ClosedRange<Double>` encodes as `[lower, upper]` (`Range` here);
-- `Date` encodes as seconds since 2001-01-01 (or ISO 8601 where the Swift code asks for it);
-- dictionaries with String or Int keys are JSON objects; other key types are flat
-  `[key, value, key, value]` arrays (`SwiftDict` marks those);
-- doubles print as Swift does: whole numbers without `.0`.
-
-Types with their own `to_json()` / `from_json(data)` use them.
+Conventions:
+- snake_case fields map to camelCase keys (`jfield(key=...)` overrides);
+- None optionals are omitted unless `jfield(always=True)`; missing keys decode to field defaults;
+- Enums encode as their raw values; `Range` encodes as `[lower, upper]`;
+- `datetime` decodes both ISO 8601 strings and legacy numeric timestamps (seconds since 2001-01-01).
+- Types defining `to_json()` / `from_json(data)` use those directly.
 """
 
 from __future__ import annotations
@@ -19,17 +13,13 @@ from __future__ import annotations
 import dataclasses
 import datetime as _dt
 import json
-import math
 import types
 import typing
 from dataclasses import MISSING, dataclass, field
 from enum import Enum
 from typing import Any
 
-SWIFT_EPOCH = _dt.datetime(2001, 1, 1, tzinfo=_dt.timezone.utc)
-
-
-# Swift spells these in capitals inside a name (`materialID`, `spindleRPM`, `modelSHA256`).
+LEGACY_SWIFT_EPOCH = _dt.datetime(2001, 1, 1, tzinfo=_dt.timezone.utc)
 ACRONYMS = {"id": "ID", "ids": "IDs", "rpm": "RPM", "sha256": "SHA256", "url": "URL", "uuid": "UUID", "wcs": "WCS", "dfm": "DFM"}
 
 
@@ -50,7 +40,7 @@ def jfield(default: Any = MISSING, *, key: str | None = None, default_factory: A
 
 @dataclass(frozen=True)
 class Range:
-    """`ClosedRange<Double>`: lower…upper, encoded `[lower, upper]`."""
+    """Closed numeric interval `lower…upper`, encoded as `[lower, upper]`."""
 
     lower: float
     upper: float
@@ -61,16 +51,12 @@ class Range:
     def clamp(self, v: float) -> float:
         return min(max(v, self.lower), self.upper)
 
-    def to_json(self) -> list:
+    def to_json(self) -> list[float]:
         return [self.lower, self.upper]
 
     @staticmethod
     def from_json(data) -> "Range":
         return Range(float(data[0]), float(data[1]))
-
-
-class SwiftDict(dict):
-    """A dictionary Swift encodes as a flat `[key, value, …]` array (non-String/Int keys)."""
 
 
 class DecodeError(ValueError):
@@ -87,7 +73,7 @@ def to_json(value: Any, iso_date: bool = False) -> Any:
     if isinstance(value, int):
         return int(value)
     if isinstance(value, float):
-        return float(value)  # numpy scalars print as np.float64(...) otherwise
+        return float(value)
     if type(value).__module__ == "numpy":
         return to_json(value.tolist(), iso_date)
     if hasattr(value, "to_json") and not isinstance(value, type):
@@ -105,11 +91,6 @@ def to_json(value: Any, iso_date: bool = False) -> Any:
                 continue
             out[meta.get("key") or camel(f.name)] = to_json(v, meta.get("iso_date", False))
         return out
-    if isinstance(value, SwiftDict):
-        flat = []
-        for k, v in value.items():
-            flat += [to_json(k), to_json(v, iso_date)]
-        return flat
     if isinstance(value, dict):
         return {str(to_json(k)): to_json(v, iso_date) for k, v in value.items()}
     if isinstance(value, (list, tuple, set, frozenset)):
@@ -122,12 +103,12 @@ def date_to_json(d: _dt.datetime, iso: bool = False):
         d = d.replace(tzinfo=_dt.timezone.utc)
     if iso:
         return d.astimezone(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return (d - SWIFT_EPOCH).total_seconds()
+    return (d - LEGACY_SWIFT_EPOCH).total_seconds()
 
 
 def date_from_json(data) -> _dt.datetime:
     if isinstance(data, (int, float)):
-        return SWIFT_EPOCH + _dt.timedelta(seconds=float(data))
+        return LEGACY_SWIFT_EPOCH + _dt.timedelta(seconds=float(data))
     text = str(data).replace("Z", "+00:00")
     return _dt.datetime.fromisoformat(text)
 
@@ -179,10 +160,6 @@ def from_json(tp: Any, data: Any) -> Any:
         return tuple(from_json(a, d) for a, d in zip(args, data))
     if origin in (dict, typing.Dict) or (isinstance(origin, type) and issubclass(origin, dict)):
         kt, vt = typing.get_args(tp) or (Any, Any)
-        if isinstance(origin, type) and issubclass(origin, SwiftDict):
-            if not isinstance(data, list) or len(data) % 2:
-                raise DecodeError("expected a flat key/value array")
-            return SwiftDict((from_json(kt, data[i]), from_json(vt, data[i + 1])) for i in range(0, len(data), 2))
         if not isinstance(data, dict):
             raise DecodeError(f"expected an object for {tp}")
         return {_key(kt, k): from_json(vt, v) for k, v in data.items()}
@@ -260,72 +237,17 @@ def _is_optional(tp: Any) -> bool:
 
 # ---------------------------------------------------------------- JSON text
 
-def _swift_number(v: float) -> str:
-    v = float(v)  # numpy scalars repr as np.float64(...)
-    if math.isnan(v) or math.isinf(v):
-        raise ValueError("Swift's JSONEncoder refuses non-finite numbers")
-    if v.is_integer() and abs(v) < 1e16:
-        return str(int(v))
-    return repr(v)
-
-
 def dumps(value: Any, *, pretty: bool = False, sort_keys: bool = True, escape_slashes: bool = False) -> str:
-    """Encodes plain JSON data (already `to_json`-ed) as Swift's JSONEncoder would print it."""
-    out: list[str] = []
-    indent_unit = "  "
-
-    def s(text: str) -> str:
-        encoded = json.dumps(text, ensure_ascii=False)
-        return encoded.replace("/", "\\/") if escape_slashes else encoded
-
-    def emit(v: Any, depth: int) -> None:
-        if v is None:
-            out.append("null")
-        elif v is True:
-            out.append("true")
-        elif v is False:
-            out.append("false")
-        elif isinstance(v, int):
-            out.append(str(int(v)))
-        elif isinstance(v, float):
-            out.append(_swift_number(v))
-        elif isinstance(v, str):
-            out.append(s(v))
-        elif isinstance(v, dict):
-            items = sorted(v.items()) if sort_keys else list(v.items())
-            if not items:
-                out.append("{\n\n" + indent_unit * depth + "}" if pretty else "{}")
-                return
-            out.append("{")
-            for i, (k, item) in enumerate(items):
-                if i:
-                    out.append(",")
-                if pretty:
-                    out.append("\n" + indent_unit * (depth + 1))
-                out.append(s(str(k)) + (" : " if pretty else ":"))
-                emit(item, depth + 1)
-            if pretty:
-                out.append("\n" + indent_unit * depth)
-            out.append("}")
-        elif isinstance(v, (list, tuple)):
-            if not v:
-                out.append("[\n\n" + indent_unit * depth + "]" if pretty else "[]")
-                return
-            out.append("[")
-            for i, item in enumerate(v):
-                if i:
-                    out.append(",")
-                if pretty:
-                    out.append("\n" + indent_unit * (depth + 1))
-                emit(item, depth + 1)
-            if pretty:
-                out.append("\n" + indent_unit * depth)
-            out.append("]")
-        else:
-            raise TypeError(f"not JSON data: {type(v).__name__}")
-
-    emit(value, 0)
-    return "".join(out)
+    """Encodes plain JSON data (already `to_json`-ed) using Python's standard `json.dumps`."""
+    text = json.dumps(
+        value,
+        ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=sort_keys,
+        indent=2 if pretty else None,
+        separators=(",", ": ") if pretty else (",", ":"),
+    )
+    return text.replace("/", "\\/") if escape_slashes else text
 
 
 def encode(value: Any, *, pretty: bool = False, sort_keys: bool = True, escape_slashes: bool = False) -> bytes:
