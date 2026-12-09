@@ -10,8 +10,8 @@ engine (coastline_app/paths.py finds it):
 
     python/  app/coastline_app/  engine/coastline_engine/  resources/
 
-then, on macOS, build/qt/Coastline Qt.app (that folder inside a small app bundle) and, on
-Windows, the folder plus `Coastline.cmd`; installer/coastline.iss (Inno Setup) turns it into
+then, on macOS, build/qt/Coastline.app (that folder inside an app bundle) and build/qt/Coastline.dmg
+and, on Windows, the folder plus `Coastline.cmd`; installer/coastline.iss (Inno Setup) turns it into
 Coastline-Setup.exe with Start-menu and desktop shortcuts.
 """
 
@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 APP = Path(__file__).resolve().parent.parent
@@ -88,6 +89,59 @@ def mac_vtk(site_src: Path, site_dst: Path) -> None:
         shutil.copy2(libs / name, dst / name)
 
 
+def build_mac_icon(app_resources: Path) -> str:
+    """Builds Coastline.icns (and Assets.car when actool supports .icon) into the app bundle."""
+    icon_doc = ROOT / "resources" / "icon" / "Coastline.icon"
+    make_icon = ROOT / "scripts" / "support" / "make-icon.swift"
+    icns = ROOT / "build" / "Coastline.icns"
+
+    sources = [p for p in (icon_doc / "icon.json", make_icon) if p.exists()]
+    stale = not icns.exists() or any(p.stat().st_mtime > icns.stat().st_mtime for p in sources)
+    if stale and make_icon.exists():
+        icns.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="coastline-icon-") as tmp:
+            tmp_dir = Path(tmp)
+            png = tmp_dir / "icon.png"
+            iconset = tmp_dir / "icon.iconset"
+            iconset.mkdir()
+            subprocess.run(["swift", str(make_icon), str(png)], check=True)
+            for s in (16, 32, 128, 256, 512):
+                subprocess.run(["sips", "-z", str(s), str(s), str(png), "--out", str(iconset / f"icon_{s}x{s}.png")],
+                               check=True, stdout=subprocess.DEVNULL)
+                subprocess.run(["sips", "-z", str(s * 2), str(s * 2), str(png), "--out", str(iconset / f"icon_{s}x{s}@2x.png")],
+                               check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", str(icns)], check=True)
+
+    if icns.exists():
+        shutil.copy2(icns, app_resources / "Coastline.icns")
+
+    if icon_doc.is_dir() and subprocess.run(["xcrun", "--find", "actool"], capture_output=True).returncode == 0:
+        with tempfile.TemporaryDirectory(prefix="coastline-actool-") as tmp:
+            res = subprocess.run(
+                ["xcrun", "actool", str(icon_doc), "--compile", str(app_resources), "--platform", "macosx",
+                 "--minimum-deployment-target", "15.0", "--app-icon", "Coastline",
+                 "--output-partial-info-plist", str(Path(tmp) / "icon.plist")],
+                capture_output=True,
+            )
+            if res.returncode == 0:
+                return "Coastline"
+    return ""
+
+
+def make_mac_dmg(app: Path, dmg: Path) -> None:
+    """Wraps Coastline.app in a compressed APFS disk image with an Applications symlink."""
+    with tempfile.TemporaryDirectory(prefix="coastline-dmg-") as tmp:
+        stage = Path(tmp)
+        subprocess.run(["cp", "-R", str(app), str(stage / app.name)], check=True)
+        (stage / "Applications").symlink_to("/Applications")
+        dmg.unlink(missing_ok=True)
+        subprocess.run(
+            ["hdiutil", "create", "-volname", "Coastline", "-srcfolder", str(stage),
+             "-fs", "APFS", "-format", "ULMO", "-ov", str(dmg)],
+            check=True, stdout=subprocess.DEVNULL,
+        )
+
+
 QT_UNUSED = ["Assistant.app", "Designer.app", "Linguist.app", "assistant.exe", "designer.exe", "linguist.exe", "qmlls", "qmlformat",
              "qmllint", "lrelease", "lupdate", "balsam", "balsamui", "svgtoqml", "qmlls.exe", "qmlformat.exe", "qmllint.exe",
              "lrelease.exe", "lupdate.exe", "include", "typesystems", "glue", "doc", "scripts", "Qt/metatypes", "Qt/translations",
@@ -140,19 +194,21 @@ def main() -> None:
     copy_tree(ROOT / "resources", bundle / "resources", lambda p: p.name in (".DS_Store", "machine-profile-sources"))
     compileall.compile_dir(str(bundle), quiet=1, workers=0)
 
+    commit_count = subprocess.run(["git", "rev-list", "--count", "HEAD"], capture_output=True, text=True, cwd=ROOT).stdout.strip() or "1"
+    short_version = os.environ.get("COASTLINE_VERSION", f"0.{commit_count}")
+
     if WINDOWS:
         (bundle / "Coastline.cmd").write_text('@echo off\r\ncd /d "%~dp0app"\r\nstart "" "%~dp0python\\pythonw.exe" -m coastline_app %*\r\n')
         print(f"made {bundle}")
         iscc = shutil.which("iscc") or r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
         if Path(iscc).exists():
-            version = os.environ.get("COASTLINE_VERSION", "0.1")  # the release workflow passes 0.<commit count>
-            subprocess.run([iscc, f"/DSource={bundle}", f"/DOutputDir={OUT}", f"/DAppVersion={version}",
+            subprocess.run([iscc, f"/DSource={bundle}", f"/DOutputDir={OUT}", f"/DAppVersion={short_version}",
                             str(APP / "installer" / "coastline.iss")], check=True)
             print(f"made {OUT / 'Coastline-Setup.exe'}")
         else:
             print("Inno Setup not found: the folder is ready; install Inno Setup 6 to make the installer.")
     elif MAC:
-        app = OUT / "Coastline Qt.app"
+        app = OUT / "Coastline.app"
         (app / "Contents" / "MacOS").mkdir(parents=True)
         (app / "Contents" / "Resources").mkdir(parents=True)
         shutil.move(str(bundle), app / "Contents" / "Resources" / "Coastline")
@@ -160,27 +216,41 @@ def main() -> None:
         launcher.write_text('#!/bin/sh\nR="$(cd "$(dirname "$0")/../Resources/Coastline" && pwd)"\ncd "$R/app"\n'
                             'exec "$R/python/bin/python3.11" -m coastline_app "$@"\n')
         launcher.chmod(0o755)
-        icns = ROOT / "build" / "Coastline.icns"
-        if icns.exists():
-            shutil.copy2(icns, app / "Contents" / "Resources" / "Coastline.icns")
-        version = subprocess.run(["git", "rev-list", "--count", "HEAD"], capture_output=True, text=True, cwd=ROOT).stdout.strip() or "1"
+        icon_name = build_mac_icon(app / "Contents" / "Resources")
+        icon_name_xml = f"  <key>CFBundleIconName</key><string>{icon_name}</string>\n" if icon_name else ""
+        bundle_id = os.environ.get("BUNDLE_ID", "app.coastline")
         (app / "Contents" / "Info.plist").write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>CFBundleName</key><string>Coastline Qt</string>
-  <key>CFBundleDisplayName</key><string>Coastline Qt</string>
-  <key>CFBundleIdentifier</key><string>app.coastline.qt</string>
+  <key>CFBundleName</key><string>Coastline</string>
+  <key>CFBundleDisplayName</key><string>Coastline</string>
+  <key>CFBundleIdentifier</key><string>{bundle_id}</string>
   <key>CFBundleExecutable</key><string>Coastline</string>
   <key>CFBundleIconFile</key><string>Coastline</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.{version}</string>
-  <key>CFBundleVersion</key><string>{version}</string>
+{icon_name_xml}  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>{short_version}</string>
+  <key>CFBundleVersion</key><string>{commit_count}</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>UTExportedTypeDeclarations</key><array><dict>
+    <key>UTTypeIdentifier</key><string>{bundle_id}.project</string>
+    <key>UTTypeDescription</key><string>Coastline Job</string>
+    <key>UTTypeConformsTo</key><array><string>public.json</string></array>
+    <key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><array><string>coastline</string></array></dict>
+  </dict></array>
+  <key>CFBundleDocumentTypes</key><array><dict>
+    <key>CFBundleTypeName</key><string>Coastline Job</string>
+    <key>CFBundleTypeRole</key><string>Editor</string>
+    <key>LSItemContentTypes</key><array><string>{bundle_id}.project</string></array>
+  </dict></array>
 </dict></plist>
 """)
         subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app)], capture_output=True)
         print(f"made {app}")
+        dmg = OUT / "Coastline.dmg"
+        print("disk image…")
+        make_mac_dmg(app, dmg)
+        print(f"made {dmg}")
     else:
         print(f"made {bundle} (run: python/bin/python3.11 -m coastline_app from app/)")
 
