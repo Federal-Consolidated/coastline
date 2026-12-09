@@ -17,6 +17,7 @@ from pathlib import Path
 from ...mill.project import Job as LegacyJob
 from ...mill.project import Step as LegacyStep
 from ...mill.project import WCSCheck as LegacyWCSCheck
+from ..post.toolpath import Role
 from . import gcode_reader as GCodeReader
 from .program_job import (
     JobSetup,
@@ -410,7 +411,7 @@ def _classify_gcode(text: str) -> tuple[Purpose, list[str]]:
     if read.probes > 0 or _PROBE_CODE_RE.search(text):
         return Purpose.PROBE, changes
 
-    cut_moves = [m for m in read.moves if m.role.value in ("cut", "plunge", "lead", "link")]
+    cut_moves = [m for m in read.moves if m.role != Role.RAPID]
     if not cut_moves:
         if read.dwell > 0:
             return Purpose.WARMUP, changes
