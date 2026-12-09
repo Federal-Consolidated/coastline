@@ -28,13 +28,19 @@ def cutter_for(kind: str, d: float, corner_r: float, length: float):
 def main() -> None:
     from ..watchdog import exit_with_parent
     exit_with_parent()
+    # stdout carries pickled results. OpenCAMLib prints diagnostics (~AdaptiveWaterline_py(),
+    # facetPush errors) to C stdout, which would corrupt the stream, so give results a private
+    # copy of fd 1 and point fd 1 at stderr for everyone else (same as server.py).
+    out = os.fdopen(os.dup(1), "wb")
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+
     job = pickle.load(sys.stdin.buffer)
     v, t = job["vertices"], job["faces"]
     stl = ocl.STLSurf()
     for a, b, c in t:
         stl.addTriangle(ocl.Triangle(ocl.Point(*v[a]), ocl.Point(*v[b]), ocl.Point(*v[c])))
     cutter = cutter_for(*job["cutter"])
-    out = sys.stdout.buffer
     crash_at = os.environ.get("COASTLINE_WL_CRASH_Z")  # tests: crash like OpenCAMLib does
     for z in job["zs"]:
         if crash_at is not None and abs(z - float(crash_at)) < 1e-6:

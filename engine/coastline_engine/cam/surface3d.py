@@ -759,12 +759,22 @@ def _waterline_levels(surf: Surface, geo: g.PartGeometry, zs: list[float], sampl
             slowest = max(slowest, time.time() - t0)
             pending.pop(0)
             yield z, raw
-        if proc.poll() is None:
+        if item is None:
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+        killed = proc.poll() is None
+        if killed:
             proc.kill()
-        proc.wait()
+            proc.wait()
         if not failed:
             break
-        if proc.returncode and proc.returncode > 0 and item is None:  # a Python error, not a crash
+        # On POSIX a signal crash has returncode < 0; on Windows os.kill(SIGSEGV) / access
+        # violations / abort produce positive codes (!= 1), while a Python error exits with 1.
+        python_error = (not killed and item is None and proc.returncode is not None
+                        and (proc.returncode == 1 if sys.platform == "win32" else proc.returncode > 0))
+        if python_error:
             err.seek(0)
             raise RuntimeError("Waterline worker failed: " + err.read().decode(errors="replace")[-600:])
         bad = pending.pop(0)
